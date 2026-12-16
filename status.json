@@ -1,8 +1,8 @@
 {
-  "seq": 1,
-  "state": "idle",
-  "activity": "",
+  "seq": 2,
+  "state": "working",
+  "activity": "editing",
   "title": "",
-  "detail": "Muse · 等待下一次任务",
-  "copy": "idle"
+  "detail": "Muse · 实现阶段",
+  "copy": "editing"
 }
