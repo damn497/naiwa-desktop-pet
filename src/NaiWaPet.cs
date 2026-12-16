@@ -1,26 +1,36 @@
+// 奶蛙桌宠 3.0 — 严格参照 DSH 大肥鱼 (QCYTSN/dsh-dafeiyu v0.1.23) 的
+// 设定 / 行为逻辑 / 交互规则 / 状态流程开发，仅将角色形象替换为奶蛙，
+// 动作与表情按奶蛙人设适配。状态源由 DSH 会话事件替换为 Muse 状态同步。
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 namespace NaiWaPet
 {
+    enum AgentState { Idle, Thinking, Working, Waiting, Success, Error, Disconnected }
+    enum Clip { Idle, Thinking, Working, WorkingSearch, WorkingCommand, Waiting, Success, Error,
+                Dragging, DragRelease, HeadPat, Poke, Tail, Eat, Stretch, Yawn }
     enum Mood { Normal, Happy, Laugh, Surprised, Sleepy, Dizzy, Love }
 
     class Particle
     {
         public float X, Y, VX, VY, Born, Life, Size;
-        public string Text;
-        public Color Color;
+        public string Text; public Color Color;
     }
+
+    class TaskRow { public AgentState State; public string Text; }
 
     public class PetForm : Form
     {
@@ -50,86 +60,69 @@ namespace NaiWaPet
         const int WS_EX_LAYERED = 0x80000;
         const int WS_EX_TOOLWINDOW = 0x80;
         const int ULW_ALPHA = 0x02;
+        const double CLIP_LONG = 10.122;      // 241 帧 @42ms
+        const double CLIP_ERROR = 4.956;      // 118 帧
+        const double CLIP_RELEASE = 2.058;    // 49 帧
+        const double INTERACTION_COOLDOWN = 1.2;
 
         Bitmap frog;
         System.Windows.Forms.Timer timer;
         Random rnd = new Random();
         double time = 0;
-        double userScale = 1.0;
-        bool facingLeft = false;
 
-        Mood mood = Mood.Normal;
-        double moodUntil = 0;
+        // ---- settings (defaults mirror dafeiyu) ----
+        double scale = 1.0;            // 0.55–1.4
+        double bubbleScale = 1.0;      // 0.8–1.2
+        bool reducedMotion = false;
+        string activityLevel = "normal"; // quiet / normal / lively
+        bool soundEnabled = true;
+        List<string> soundStates = new List<string>(new string[] { "SUCCESS", "ERROR" });
+        string bubbleMode = "always";  // always / hidden / custom
+        List<string> bubbleStates = new List<string>(new string[] { "SUCCESS", "ERROR", "WAITING" });
+        string statusUrl = "https://raw.githubusercontent.com/damn497/naiwa-desktop-pet/main/status.json";
+        string githubToken = "";
+        double posX = -1, posY = -1;
+        string configDir, configPath;
+
+        // ---- state machine: base + pulse + overlay ----
+        AgentState baseState = AgentState.Idle;
+        string activity = "";          // searching/editing/testing/commanding/using-tool
+        AgentState pulseState = AgentState.Idle;
+        double pulseUntil = -1;
+        Clip overlayClip = Clip.Idle;
+        bool hasOverlay = false;
+        bool overlayIsMicro = false;
+        double overlayStart = 0, overlayDuration = 0;
+        Clip currentClip = Clip.Idle;
+        double clipStart = 0;
+        double lastInteractionAt = -10;
+        Clip lastMicro = Clip.Idle;
+        double nextMicroAt = 0;
+        int copySeq = 0;
+
+        // ---- status card ----
+        string cardTitle = "", cardDetail = "";
+        AgentState cardState = AgentState.Idle;
+        double cardUntil = 0;
+        string statusDetail = "Muse · 等待下一次任务";
+        List<TaskRow> tasks = new List<TaskRow>();
+
+        // ---- drag ----
+        bool mouseDown = false, dragging = false;
+        Point downPos; double downPetX, downPetY;
+        double dragOffsetX, dragOffsetY;
+
         double nextBlink = 2, blinkStart = -1;
-        double gazeX = 0, gazeY = 0, gazeTargetX = 0, gazeTargetY = 0, nextWander = 4;
-
-        double walkUntil = -1; int walkDir = -1;
-        double danceUntil = -1;
-        double jumpStart = -10; bool spinJump = false;
-        double waveStart = -10;
-        double sneezeStart = -10;
-        double stretchStart = -10;
-        bool sleeping = false;
-        double lastInteract = 0;
-        double nextAction = 5;
-
-        // spring squash
-        double squash = 0, squashVel = 0;
-        double belly = 0; // feed fatness 0..1
-        double burpAt = -1;
-
-        // physics / throw
-        bool flying = false;
-        double velX = 0, velY = 0;
-        double posX, posY;
-
-        // drag / press
-        bool dragging = false, dragMoved = false;
-        Point dragOffset, downPos;
-        double downTime = 0;
-        List<double[]> dragTrail = new List<double[]>(); // t, x, y
-
-        // poke combo
-        int pokeCount = 0; double pokeWindowStart = 0;
-
-        // bubble
-        string bubbleText = "";
-        double bubbleStart = 0, bubbleUntil = 0;
-
         List<Particle> particles = new List<Particle>();
 
-        // features
-        bool followMouse = false;
-        bool soundOn = true;
-        DateTime pomodoroEnd = DateTime.MinValue;
-        bool waterReminder = false;
-        DateTime nextWater = DateTime.MaxValue;
-        int lastHourChimed = -1;
+        // ---- status sync ----
+        double nextPollAt = 0;
+        long lastSeq = -1;
+        int pollFailures = 0;
+        bool everPolled = false;
+        string lastApprovalId = "";
 
-        ToolStripMenuItem miFollow, miWater, miSound, miAutoStart, miPomodoro;
-
-        string[] phrases = new string[] {
-            "呱！", "今天也要加油呀", "摸摸肚子，财运滚滚", "我在陪你干活呢",
-            "TK 大卖！", "休息一下眼睛吧", "奶蛙报道！", "喝口水再继续",
-            "订单来啦订单来啦", "你真棒，呱！", "眼珠子在看你哦",
-            "把我扔出去试试？", "长按我有惊喜", "连戳我会怎样呢…"
-        };
-        string[] jokes = new string[] {
-            "为什么青蛙不吃辣？因为它怕呱（挂）掉！",
-            "奶蛙去面试，面试官问特长，它说：我特别能装，装可爱。",
-            "什么蛙最有钱？金蟾。但我最可爱，呱。",
-            "为什么电脑不怕冷？因为它有 Windows（窗户）还开着机。",
-            "我昨天去健身了，练的是…肚子，越练越大。",
-            "青蛙和奶茶的区别？一个呱呱叫，一个甜甜的，我两个都是。"
-        };
-        string[] fortunes = new string[] {
-            "大吉 ★★★★★ 今天适合上新品，流量会眷顾你",
-            "吉 ★★★★☆ 适合谈达人合作，佣金别定太低",
-            "中吉 ★★★☆☆ 稳扎稳打，检查一下库存和售后",
-            "小吉 ★★★☆☆ 适合学习，刷十条带货视频记钩子",
-            "末吉 ★★☆☆☆ 今天别冲动进货，先测品再说",
-            "大吉 ★★★★★ 财运在肚子里，摸摸我沾沾喜气"
-        };
+        Dictionary<string, string[]> copy = new Dictionary<string, string[]>();
 
         protected override CreateParams CreateParams
         {
@@ -143,591 +136,680 @@ namespace NaiWaPet
 
         public PetForm()
         {
+            Text = "奶蛙";
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
+            Cursor = Cursors.Hand;
+
+            InitCopy();
+            configDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NaiWaPet");
+            configPath = Path.Combine(configDir, "config.json");
+            LoadConfig();
 
             Assembly asm = Assembly.GetExecutingAssembly();
             using (Stream s = asm.GetManifestResourceStream("NaiWaPet.frog.png"))
                 frog = new Bitmap(s);
 
-            Size = new Size(CanvasW(), CanvasH());
+            Size = new Size(WindowW(), WindowH());
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            posX = wa.Right - Width - 30;
-            posY = wa.Bottom - Height - 6;
+            if (posX < 0 || posY < 0)
+            {
+                posX = wa.Right - Width - 24;
+                posY = wa.Bottom - Height - 24;
+            }
+            ClampPos();
             Location = new Point((int)posX, (int)posY);
 
             BuildMenu();
-
             MouseDown += OnMouseDown;
             MouseMove += OnMouseMove;
             MouseUp += OnMouseUp;
-            MouseDoubleClick += delegate { SpinJump(); };
-            MouseWheel += delegate(object sender, MouseEventArgs e) { ResizePet(e.Delta > 0 ? 1.08 : 0.93); };
+            MouseDoubleClick += delegate { Interact(Clip.HeadPat, "好啦好啦，知道你喜欢我~"); };
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 33;
             timer.Tick += delegate { Tick(); };
             timer.Start();
 
-            int h = DateTime.Now.Hour;
-            if (h >= 23 || h < 5) Say("这么晚还不睡？奶蛙陪你，但别熬太久");
-            else Say("奶蛙 2.0 报道！眼睛会动了哦");
+            // initial card (dafeiyu: 4200ms)
+            ShowCard(PickCopy("idle"), "Muse · 等待下一次任务", AgentState.Idle, 4.2);
+            ScheduleMicro();
+            nextPollAt = 1.0;
             Render();
         }
 
-        int CanvasW() { return (int)(380 * userScale); }
-        int CanvasH() { return (int)(410 * userScale); }
-        Rectangle WorkArea() { return Screen.FromControl(this).WorkingArea; }
-        double GroundY() { return WorkArea().Bottom - Height - 6; }
-
-        // ---------- menu ----------
-        ToolStripMenuItem Item(string text, EventHandler onClick)
+        void InitCopy()
         {
-            ToolStripMenuItem it = new ToolStripMenuItem(text);
-            if (onClick != null) it.Click += onClick;
-            return it;
+            copy["idle"] = new string[] { "我在这儿等新任务哦", "现在暂时没任务呢", "奶蛙正在待命中~" };
+            copy["preparing"] = new string[] { "新任务正在梳理中哦~", "让我先看看项目呢", "正在理清接下来要做什么呀" };
+            copy["thinking"] = new string[] { "正在认真想下一步呢", "正在梳理思路哦~", "让我整理一下刚才的结果呢" };
+            copy["searching"] = new string[] { "正在帮你找相关内容呢", "正在项目里仔细找找哦~", "正在查看相关文件呢" };
+            copy["editing"] = new string[] { "这部分正在修改中哦", "正在把改动写进去呢", "正在认真调整实现呢" };
+            copy["testing"] = new string[] { "正在认真检查结果呢", "正在跑测试确认一下哦", "正在验证改动有没有问题呢" };
+            copy["commanding"] = new string[] { "正在执行项目命令呢", "正在让项目跑起来哦", "正在看看命令执行得怎么样呢" };
+            copy["working"] = new string[] { "正在继续处理任务呢", "这一步正在进行中哦", "奶蛙还在认真干活呢" };
+            copy["result"] = new string[] { "正在整理刚才的结果呢", "这一步处理好了，继续看看哦", "正在确认下一步怎么做呢" };
+            copy["waiting"] = new string[] { "需要你确认一下后续呢", "这里要等你看一下哦", "轮到你来决定下一步啦" };
+            copy["approval"] = new string[] { "需要你审批一下哦", "这里在等你的批准呢", "有个权限操作要你确认一下啦" };
+            copy["success"] = new string[] { "这次的任务搞定啦~", "这一轮顺利完成啦", "任务完成咯~" };
+            copy["toolError"] = new string[] { "这一步好像没跑通呢", "刚才的操作遇到一点问题哦", "这里卡了一下，我再等等你呢" };
+            copy["error"] = new string[] { "任务好像遇到一点问题呢", "这里需要回来看看啦", "这次没有顺利跑完呢" };
+            copy["stopped"] = new string[] { "任务已经停下来啦", "这次任务先停在这里哦" };
+            copy["limit"] = new string[] { "内容有点多，到上限啦", "这次输出已经到上限咯" };
         }
 
-        void BuildMenu()
+        string PickCopy(string group)
         {
-            ContextMenuStrip menu = new ContextMenuStrip();
-
-            ToolStripMenuItem play = Item("陪我玩", null);
-            play.DropDownItems.Add(Item("摸摸头", delegate { PatHead(); }));
-            play.DropDownItems.Add(Item("戳肚子", delegate { PokeBelly(); }));
-            play.DropDownItems.Add(Item("喂块蛋糕", delegate { Feed(); }));
-            play.DropDownItems.Add(Item("跳支舞", delegate { Dance(); }));
-            play.DropDownItems.Add(Item("转圈跳", delegate { SpinJump(); }));
-            play.DropDownItems.Add(Item("去散步", delegate { StartWalk(); }));
-            menu.Items.Add(play);
-
-            ToolStripMenuItem tools = Item("小工具", null);
-            tools.DropDownItems.Add(Item("今日运势", delegate { Fortune(); }));
-            tools.DropDownItems.Add(Item("讲个笑话", delegate { Say(jokes[rnd.Next(jokes.Length)]); SetMood(Mood.Laugh, 2); }));
-            tools.DropDownItems.Add(Item("现在几点", delegate { ReportTime(); }));
-            miPomodoro = Item("专注 25 分钟", delegate { TogglePomodoro(); });
-            tools.DropDownItems.Add(miPomodoro);
-            miWater = Item("提醒我喝水", delegate { ToggleWater(); });
-            tools.DropDownItems.Add(miWater);
-            miFollow = Item("跟随鼠标", delegate { followMouse = !followMouse; Say(followMouse ? "好，我跟着你的鼠标走" : "不跟了，我歇会儿"); Wake(); });
-            tools.DropDownItems.Add(miFollow);
-            menu.Items.Add(tools);
-
-            ToolStripMenuItem settings = Item("设置", null);
-            settings.DropDownItems.Add(Item("变大一点", delegate { ResizePet(1.15); }));
-            settings.DropDownItems.Add(Item("变小一点", delegate { ResizePet(0.87); }));
-            miSound = Item("声音", delegate { soundOn = !soundOn; if (soundOn) Beep(880, 80); });
-            settings.DropDownItems.Add(miSound);
-            miAutoStart = Item("开机自启", delegate { ToggleAutoStart(); });
-            settings.DropDownItems.Add(miAutoStart);
-            menu.Items.Add(settings);
-
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(Item("退出桌宠", delegate { Close(); }));
-
-            menu.Opening += delegate
-            {
-                miFollow.Checked = followMouse;
-                miWater.Checked = waterReminder;
-                miSound.Checked = soundOn;
-                miAutoStart.Checked = IsAutoStart();
-                miPomodoro.Checked = pomodoroEnd > DateTime.Now;
-                miPomodoro.Text = pomodoroEnd > DateTime.Now ? "取消专注" : "专注 25 分钟";
-            };
-            ContextMenuStrip = menu;
+            string[] arr;
+            if (!copy.TryGetValue(group, out arr) || arr.Length == 0) return "";
+            return arr[Math.Abs(copySeq) % arr.Length];
         }
 
-        bool IsAutoStart()
+        // ---------- sizing (dafeiyu formulas) ----------
+        int PetW() { return (int)Math.Round(412 * scale); }
+        int PetH() { return (int)Math.Round(344 * scale); }
+        int CardW() { return (int)Math.Round(420 * bubbleScale); }
+        int CardH()
         {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-                    return k != null && k.GetValue("NaiWaPet") != null;
-            }
-            catch { return false; }
+            double s = bubbleScale;
+            if (tasks.Count >= 2)
+                return (int)Math.Round((58 + Math.Min(tasks.Count, 3) * 26 + (tasks.Count > 3 ? 26 : 0)) * s);
+            return (int)Math.Round(84 * s);
         }
+        bool CardReserved() { return bubbleMode != "hidden"; }
+        int WindowW() { return Math.Max(PetW() + 50, CardW() + 28); }
+        int WindowH() { return CardReserved() ? PetH() + CardH() + 34 : PetH() + 26; }
 
-        void ToggleAutoStart()
+        void ApplySize()
         {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    if (IsAutoStart()) { k.DeleteValue("NaiWaPet", false); Say("开机自启关啦"); }
-                    else { k.SetValue("NaiWaPet", "\"" + Application.ExecutablePath + "\""); Say("好，开机我就自己出来陪你"); }
-                }
-            }
-            catch { Say("设置失败了，呱"); }
-        }
-
-        // ---------- actions ----------
-        void Wake() { lastInteract = time; if (sleeping) { sleeping = false; bubbleUntil = 0; } }
-        void SetMood(Mood m, double seconds) { mood = m; moodUntil = time + seconds; }
-        void Say() { Say(phrases[rnd.Next(phrases.Length)]); }
-        void Say(string text)
-        {
-            bubbleText = text;
-            bubbleStart = time;
-            bubbleUntil = time + Math.Max(2.6, text.Length * 0.22);
-        }
-
-        void Beep(int freq, int ms)
-        {
-            if (!soundOn) return;
-            ThreadPool.QueueUserWorkItem(delegate { try { Console.Beep(freq, ms); } catch { } });
-        }
-        void Boing()
-        {
-            if (!soundOn) return;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try { Console.Beep(320, 60); Console.Beep(520, 60); Console.Beep(760, 90); } catch { }
-            });
-        }
-
-        void PatHead()
-        {
-            Wake(); SetMood(Mood.Love, 1.8);
-            Say(new string[] { "嘿嘿，摸头杀", "头顶暖暖的", "再摸一下嘛" }[rnd.Next(3)]);
-            SpawnParticles("♥", 6, Color.FromArgb(240, 90, 130));
-            squashVel -= 2.2;
-        }
-
-        void PokeBelly()
-        {
-            Wake(); SetMood(Mood.Laugh, 1.4);
-            Say(new string[] { "哈哈痒痒的", "肚子是财运开关", "呱哈哈" }[rnd.Next(3)]);
-            SpawnParticles("♥", 4, Color.FromArgb(240, 90, 130));
-            squashVel -= 3.2; Beep(620, 70);
-        }
-
-        void TickleFoot()
-        {
-            Wake(); SetMood(Mood.Surprised, 1.2);
-            Say("哎呀脚底板痒！");
-            Jump(false);
-        }
-
-        void Feed()
-        {
-            Wake(); SetMood(Mood.Happy, 2.5);
-            belly = Math.Min(1.0, belly + 0.55);
-            burpAt = time + 4 + rnd.NextDouble() * 3;
-            Say(new string[] { "啊呜，好吃！", "蛋糕！奶蛙最爱", "肚子又圆了一点" }[rnd.Next(3)]);
-            SpawnParticles("♥", 8, Color.FromArgb(240, 90, 130));
-            squashVel -= 2.5;
-        }
-
-        void Dance()
-        {
-            Wake(); danceUntil = time + 9; walkUntil = -1;
-            SetMood(Mood.Happy, 9);
-            Say("音乐起！奶蛙开跳");
-            Boing();
-        }
-
-        void Jump(bool spin)
-        {
-            Wake();
-            if (jumpStart > time - 0.8) return;
-            jumpStart = time; spinJump = spin;
-            squashVel += 2.0;
-            Boing();
-        }
-        void SpinJump() { Jump(true); Say("看我转圈圈！"); SetMood(Mood.Happy, 1.5); }
-
-        void StartWalk()
-        {
-            Wake();
-            walkDir = rnd.Next(2) == 0 ? -1 : 1;
-            facingLeft = walkDir < 0;
-            walkUntil = time + 3.5 + rnd.NextDouble() * 4;
-        }
-
-        void Fortune()
-        {
-            Wake();
-            int seed = DateTime.Now.Year * 10000 + DateTime.Now.Month * 100 + DateTime.Now.Day;
-            Random dayRnd = new Random(seed);
-            Say("今日运势：" + fortunes[dayRnd.Next(fortunes.Length)]);
-            SetMood(Mood.Happy, 3);
-            SpawnParticles("✦", 7, Color.FromArgb(245, 180, 40));
-        }
-
-        void ReportTime()
-        {
-            Wake();
-            DateTime now = DateTime.Now;
-            string[] week = new string[] { "日", "一", "二", "三", "四", "五", "六" };
-            Say("现在是 " + now.ToString("HH:mm") + "，星期" + week[(int)now.DayOfWeek] + "，呱");
-        }
-
-        void TogglePomodoro()
-        {
-            Wake();
-            if (pomodoroEnd > DateTime.Now)
-            {
-                pomodoroEnd = DateTime.MinValue;
-                Say("专注取消啦，休息一下也好");
-            }
-            else
-            {
-                pomodoroEnd = DateTime.Now.AddMinutes(25);
-                Say("开始专注 25 分钟，我陪你，不吵你");
-                SetMood(Mood.Happy, 2);
-            }
-        }
-
-        void ToggleWater()
-        {
-            Wake();
-            waterReminder = !waterReminder;
-            if (waterReminder)
-            {
-                nextWater = DateTime.Now.AddMinutes(30);
-                Say("好，每 30 分钟提醒你喝水");
-            }
-            else Say("喝水提醒关啦，自己记得喝哦");
-        }
-
-        void ResizePet(double factor)
-        {
-            double old = userScale;
-            userScale = Math.Max(0.55, Math.Min(1.8, userScale * factor));
-            if (Math.Abs(userScale - old) < 0.001) return;
             double bottom = posY + Height, centerX = posX + Width / 2.0;
-            Size = new Size(CanvasW(), CanvasH());
+            Size = new Size(WindowW(), WindowH());
             posX = centerX - Width / 2.0;
             posY = bottom - Height;
             ClampPos();
-            Wake();
-            Render();
+            Location = new Point((int)Math.Round(posX), (int)Math.Round(posY));
         }
 
         void ClampPos()
         {
-            Rectangle wa = WorkArea();
-            posX = Math.Max(wa.Left - Width / 3.0, Math.Min(wa.Right - Width * 2.0 / 3.0, posX));
-            posY = Math.Max(wa.Top - Height / 3.0, Math.Min(wa.Bottom - Height / 2.0, posY));
+            Rectangle wa = Screen.FromPoint(new Point((int)posX + Width / 2, (int)posY + Height / 2)).WorkingArea;
+            posX = Math.Max(wa.Left - Width + 60, Math.Min(wa.Right - 60, posX));
+            posY = Math.Max(wa.Top - Height + 60, Math.Min(wa.Bottom - 60, posY));
         }
 
-        void SpawnParticles(string text, int count, Color color)
+        // ---------- config / layout persistence ----------
+        void LoadConfig()
         {
-            float cx = CanvasW() / 2f, cy = CanvasH() - 200f * (float)userScale;
-            for (int i = 0; i < count; i++)
+            try
             {
-                Particle p = new Particle();
-                p.X = cx + (float)(rnd.NextDouble() - 0.5) * 130 * (float)userScale;
-                p.Y = cy + (float)(rnd.NextDouble() - 0.5) * 60 * (float)userScale;
-                p.VX = (float)(rnd.NextDouble() - 0.5) * 36;
-                p.VY = -46 - (float)rnd.NextDouble() * 42;
-                p.Born = (float)time; p.Life = 1.5f;
-                p.Text = text; p.Color = color;
-                p.Size = 14 + (float)rnd.NextDouble() * 10;
-                particles.Add(p);
+                if (!File.Exists(configPath)) { SaveConfig(); return; }
+                string t = File.ReadAllText(configPath, Encoding.UTF8);
+                scale = Clamp(GetNum(t, "scale", 1.0), 0.55, 1.4);
+                bubbleScale = Clamp(GetNum(t, "bubbleScale", 1.0), 0.8, 1.2);
+                reducedMotion = GetBool(t, "reducedMotion", false);
+                activityLevel = GetStr(t, "activityLevel", "normal");
+                soundEnabled = GetBool(t, "soundEnabled", true);
+                bubbleMode = GetStr(t, "bubbleMode", "always");
+                statusUrl = GetStr(t, "statusUrl", statusUrl);
+                githubToken = GetStr(t, "githubToken", "");
+                posX = GetNum(t, "posX", -1);
+                posY = GetNum(t, "posY", -1);
+                string ss = GetStr(t, "soundStates", "SUCCESS,ERROR");
+                soundStates = new List<string>(ss.Split(','));
+                string bs = GetStr(t, "bubbleStates", "SUCCESS,ERROR,WAITING");
+                bubbleStates = new List<string>(bs.Split(','));
+            }
+            catch { }
+        }
+
+        void SaveConfig()
+        {
+            try
+            {
+                Directory.CreateDirectory(configDir);
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("{");
+                sb.AppendLine("  \"scale\": " + scale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + ",");
+                sb.AppendLine("  \"bubbleScale\": " + bubbleScale.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + ",");
+                sb.AppendLine("  \"reducedMotion\": " + (reducedMotion ? "true" : "false") + ",");
+                sb.AppendLine("  \"activityLevel\": \"" + activityLevel + "\",");
+                sb.AppendLine("  \"soundEnabled\": " + (soundEnabled ? "true" : "false") + ",");
+                sb.AppendLine("  \"soundStates\": \"" + string.Join(",", soundStates.ToArray()) + "\",");
+                sb.AppendLine("  \"bubbleMode\": \"" + bubbleMode + "\",");
+                sb.AppendLine("  \"bubbleStates\": \"" + string.Join(",", bubbleStates.ToArray()) + "\",");
+                sb.AppendLine("  \"statusUrl\": \"" + statusUrl + "\",");
+                sb.AppendLine("  \"githubToken\": \"" + githubToken + "\",");
+                sb.AppendLine("  \"posX\": " + ((int)posX) + ",");
+                sb.AppendLine("  \"posY\": " + ((int)posY));
+                sb.AppendLine("}");
+                string tmp = configPath + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(configPath)) File.Delete(configPath);
+                File.Move(tmp, configPath);
+            }
+            catch { }
+        }
+
+        static double Clamp(double v, double lo, double hi) { return Math.Max(lo, Math.Min(hi, v)); }
+        static double GetNum(string t, string key, double def)
+        {
+            Match m = Regex.Match(t, "\"" + key + "\"\\s*:\\s*(-?[0-9.]+)");
+            double v;
+            return m.Success && double.TryParse(m.Groups[1].Value,
+                System.Globalization.NumberStyles.Any,
+                System.Globalization.CultureInfo.InvariantCulture, out v) ? v : def;
+        }
+        static bool GetBool(string t, string key, bool def)
+        {
+            Match m = Regex.Match(t, "\"" + key + "\"\\s*:\\s*(true|false)");
+            return m.Success ? m.Groups[1].Value == "true" : def;
+        }
+        static string GetStr(string t, string key, string def)
+        {
+            Match m = Regex.Match(t, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value : def;
+        }
+
+        // ---------- menu (dafeiyu order) ----------
+        void BuildMenu()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+
+            ToolStripMenuItem sizeMenu = new ToolStripMenuItem("大小");
+            double[] sizePresets = new double[] { 0.6, 0.8, 1.0, 1.25 };
+            string[] sizeNames = new string[] { "迷你", "小", "标准", "大" };
+            for (int i = 0; i < sizePresets.Length; i++)
+            {
+                double preset = sizePresets[i];
+                ToolStripMenuItem it = new ToolStripMenuItem(sizeNames[i]);
+                it.Tag = preset;
+                it.Click += delegate { scale = preset; ApplySize(); SaveConfig(); Render(); };
+                sizeMenu.DropDownItems.Add(it);
+            }
+            menu.Items.Add(sizeMenu);
+
+            ToolStripMenuItem bubbleMenu = new ToolStripMenuItem("气泡大小");
+            double[] bubblePresets = new double[] { 0.8, 1.0, 1.2 };
+            string[] bubbleNames = new string[] { "小", "标准", "大" };
+            for (int i = 0; i < bubblePresets.Length; i++)
+            {
+                double preset = bubblePresets[i];
+                ToolStripMenuItem it = new ToolStripMenuItem(bubbleNames[i]);
+                it.Tag = preset;
+                it.Click += delegate { bubbleScale = preset; ApplySize(); SaveConfig(); Render(); };
+                bubbleMenu.DropDownItems.Add(it);
+            }
+            menu.Items.Add(bubbleMenu);
+
+            ToolStripMenuItem miReduced = new ToolStripMenuItem("减少动态");
+            miReduced.Click += delegate { reducedMotion = !reducedMotion; SaveConfig(); Render(); };
+            menu.Items.Add(miReduced);
+
+            menu.Items.Add(new ToolStripMenuItem("打开 Muse", null, delegate { OpenClaude(); }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("本次隐藏", null, delegate { SaveConfig(); Hide(); }));
+            menu.Items.Add(new ToolStripMenuItem("本次关闭", null, delegate { SaveConfig(); Close(); }));
+
+            menu.Opening += delegate
+            {
+                foreach (ToolStripItem it in sizeMenu.DropDownItems)
+                    ((ToolStripMenuItem)it).Checked = Math.Abs(scale - (double)it.Tag) < 0.05;
+                foreach (ToolStripItem it in bubbleMenu.DropDownItems)
+                    ((ToolStripMenuItem)it).Checked = Math.Abs(bubbleScale - (double)it.Tag) < 0.05;
+                miReduced.Checked = reducedMotion;
+            };
+            ContextMenuStrip = menu;
+        }
+
+        void OpenClaude()
+        {
+            try { Process.Start("https://muse.ai"); }
+            catch
+            {
+                ShowCard("无法打开 Muse", "请确认网络正常，或手动打开 muse.ai", AgentState.Error, 4.0);
             }
         }
 
-        // ---------- mouse ----------
+        // ---------- state machine ----------
+        Clip BaseClip()
+        {
+            AgentState st = time < pulseUntil ? pulseState : baseState;
+            switch (st)
+            {
+                case AgentState.Thinking: return Clip.Thinking;
+                case AgentState.Waiting: return Clip.Waiting;
+                case AgentState.Success: return Clip.Success;
+                case AgentState.Error: return Clip.Error;
+                case AgentState.Working:
+                    if (activity == "searching") return Clip.WorkingSearch;
+                    if (activity == "commanding" || activity == "testing") return Clip.WorkingCommand;
+                    return Clip.Working;
+                default: return Clip.Idle;
+            }
+        }
+
+        void SetBaseState(AgentState st, string act, string title, string detail, string copyGroup)
+        {
+            bool changed = st != baseState || act != activity;
+            baseState = st;
+            activity = act ?? "";
+            if (detail != null && detail.Length > 0) statusDetail = detail;
+            if (st != AgentState.Idle)
+            {
+                // non-idle cancels pulse and non-drag overlay
+                pulseUntil = -1;
+                if (hasOverlay && overlayClip != Clip.Dragging) hasOverlay = false;
+            }
+            if (changed || title != null)
+            {
+                string t = title != null && title.Length > 0 ? title : PickCopy(copyGroup ?? GroupFor(st, act));
+                double ttl = (st == AgentState.Thinking || st == AgentState.Working ||
+                              st == AgentState.Waiting || st == AgentState.Error)
+                              ? double.MaxValue : 4.2;
+                ShowCard(t, statusDetail, st, ttl);
+            }
+            ScheduleMicro();
+        }
+
+        string GroupFor(AgentState st, string act)
+        {
+            switch (st)
+            {
+                case AgentState.Thinking: return "thinking";
+                case AgentState.Waiting: return "waiting";
+                case AgentState.Error: return "error";
+                case AgentState.Working:
+                    if (act == "searching") return "searching";
+                    if (act == "editing") return "editing";
+                    if (act == "testing") return "testing";
+                    if (act == "commanding") return "commanding";
+                    return "working";
+                default: return "idle";
+            }
+        }
+
+        void Pulse(AgentState st, string title, string detail, string copyGroup)
+        {
+            double ttl = st == AgentState.Success ? 2.2 : 1.8;
+            double clipDur = st == AgentState.Success ? CLIP_LONG : CLIP_ERROR;
+            double dur = reducedMotion ? ttl : Math.Max(ttl, clipDur);
+            double until = time + dur;
+            if (pulseState == st && pulseUntil > until) until = pulseUntil; // merge/extend
+            pulseState = st;
+            pulseUntil = until;
+            if (detail != null && detail.Length > 0) statusDetail = detail;
+            string t = title != null && title.Length > 0 ? title : PickCopy(copyGroup);
+            ShowCard(t, statusDetail, st, dur);
+            PlaySound(st == AgentState.Success ? "SUCCESS" : "ERROR");
+        }
+
+        void ShowCard(string title, string detail, AgentState st, double ttlSeconds)
+        {
+            cardTitle = title ?? "";
+            cardDetail = detail ?? "";
+            cardState = st;
+            cardUntil = ttlSeconds >= double.MaxValue / 2 ? double.MaxValue : time + ttlSeconds;
+        }
+
+        bool CardVisible()
+        {
+            if (bubbleMode == "hidden") return false;
+            if (time >= cardUntil || cardTitle.Length == 0) return false;
+            if (bubbleMode == "custom" && !bubbleStates.Contains(StateName(cardState))) return false;
+            return true;
+        }
+
+        static string StateName(AgentState st)
+        {
+            switch (st)
+            {
+                case AgentState.Thinking: return "THINKING";
+                case AgentState.Working: return "WORKING";
+                case AgentState.Waiting: return "WAITING";
+                case AgentState.Success: return "SUCCESS";
+                case AgentState.Error: return "ERROR";
+                case AgentState.Disconnected: return "DISCONNECTED";
+                default: return "IDLE";
+            }
+        }
+
+        void PlaySound(string stateName)
+        {
+            if (!soundEnabled || !soundStates.Contains(stateName)) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (stateName == "SUCCESS") { Console.Beep(784, 110); Console.Beep(1047, 160); }
+                    else if (stateName == "ERROR") { Console.Beep(392, 140); Console.Beep(311, 200); }
+                    else if (stateName == "APPROVAL") { Console.Beep(988, 120); }
+                }
+                catch { }
+            });
+        }
+
+        // ---------- interaction ----------
         void OnMouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
-            dragging = true; dragMoved = false;
-            flying = false;
+            mouseDown = true; dragging = false;
             downPos = Cursor.Position;
-            downTime = time;
-            dragOffset = new Point(Cursor.Position.X - (int)posX, Cursor.Position.Y - (int)posY);
-            dragTrail.Clear();
-            dragTrail.Add(new double[] { time, Cursor.Position.X, Cursor.Position.Y });
-            Wake();
-            if (mood == Mood.Sleepy) { SetMood(Mood.Surprised, 0.8); Say("醒啦醒啦"); }
+            downPetX = posX; downPetY = posY;
+            dragOffsetX = Cursor.Position.X - posX;
+            dragOffsetY = Cursor.Position.Y - posY;
         }
 
         void OnMouseMove(object sender, MouseEventArgs e)
         {
-            if (!dragging) return;
+            if (!mouseDown) return;
             Point p = Cursor.Position;
-            if (Math.Abs(p.X - downPos.X) + Math.Abs(p.Y - downPos.Y) > 7) dragMoved = true;
-            dragTrail.Add(new double[] { time, p.X, p.Y });
-            while (dragTrail.Count > 2 && time - dragTrail[0][0] > 0.16) dragTrail.RemoveAt(0);
-            if (dragMoved)
+            int manhattan = Math.Abs(p.X - downPos.X) + Math.Abs(p.Y - downPos.Y);
+            posX = p.X - dragOffsetX;
+            posY = p.Y - dragOffsetY;
+            if (!dragging && manhattan > 5)
             {
-                double newX = p.X - dragOffset.X, newY = p.Y - dragOffset.Y;
-                facingLeft = newX < posX - 2 ? true : (newX > posX + 2 ? false : facingLeft);
-                posX = newX; posY = newY;
-                walkUntil = -1; danceUntil = -1;
-                Render();
+                dragging = true;
+                hasOverlay = true; overlayIsMicro = false;
+                overlayClip = Clip.Dragging; overlayStart = time; overlayDuration = double.MaxValue;
             }
+            Render();
         }
 
         void OnMouseUp(object sender, MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left || !dragging) return;
-            dragging = false;
-            Wake();
-            double held = time - downTime;
-
-            if (!dragMoved)
+            if (e.Button != MouseButtons.Left || !mouseDown) return;
+            mouseDown = false;
+            if (dragging)
             {
-                if (held > 0.55)
+                dragging = false;
+                ClampPos();
+                SaveConfig();
+                if (reducedMotion)
                 {
-                    // charged launch easter egg
-                    double power = Math.Min(1.0, (held - 0.55) / 1.1);
-                    flying = true;
-                    velX = (rnd.NextDouble() - 0.5) * 260;
-                    velY = -(620 + power * 780);
-                    spinJump = power > 0.55;
-                    jumpStart = time;
-                    SetMood(Mood.Surprised, 1.4);
-                    Say(power > 0.55 ? "蓄力发射——！" : "弹起来啦！");
-                    Boing();
-                    return;
+                    hasOverlay = false;
                 }
-                RegisterPoke(e.Location);
+                else
+                {
+                    hasOverlay = true; overlayIsMicro = false;
+                    overlayClip = Clip.DragRelease; overlayStart = time; overlayDuration = CLIP_RELEASE;
+                }
+                ScheduleMicro();
+                Render();
                 return;
             }
-
-            // throw physics from drag velocity
-            if (dragTrail.Count >= 2)
-            {
-                double[] first = dragTrail[0], last = dragTrail[dragTrail.Count - 1];
-                double dt = Math.Max(0.03, last[0] - first[0]);
-                velX = (last[1] - first[1]) / dt;
-                velY = (last[2] - first[2]) / dt;
-                double speed = Math.Sqrt(velX * velX + velY * velY);
-                if (speed > 260)
-                {
-                    flying = true;
-                    velX = Math.Max(-1500, Math.Min(1500, velX));
-                    velY = Math.Max(-1500, Math.Min(1500, velY));
-                    SetMood(Mood.Surprised, 1.2);
-                    Say(speed > 950 ? "飞——起——来——啦！" : "哇，扔我！");
-                    return;
-                }
-            }
-            // gentle drop: fall to ground if high up
-            if (posY < GroundY() - 130)
-            {
-                flying = true; velX = 0; velY = 60;
-                SetMood(Mood.Surprised, 1);
-                Say("啊——要掉下去了");
-            }
-            else ClampPos();
+            // click zones relative to pet rect (pet is centered, bottom area)
+            float petTop = Height - PetH() - 13;
+            float petLeft = (Width - PetW()) / 2f;
+            double relX = e.Location.X - petLeft;
+            double relY = e.Location.Y - petTop;
+            if (relY < PetH() * 0.45) Interact(Clip.HeadPat, "摸摸也不能让我少干活哦~");
+            else if (relX > PetW() * 0.72) Interact(Clip.Tail, "这里不是尾巴啦！");
+            else Interact(Clip.Poke, "戳我干嘛，任务还在跑呢");
         }
 
-        void RegisterPoke(Point loc)
+        void Interact(Clip clip, string text)
         {
-            if (time - pokeWindowStart > 4) { pokeWindowStart = time; pokeCount = 0; }
-            pokeCount++;
-
-            if (pokeCount >= 10)
+            // guard: pulse / interaction overlay / cooldown -> fully rejected
+            if (time < pulseUntil) return;
+            if (hasOverlay && !overlayIsMicro) return;
+            if (time - lastInteractionAt < INTERACTION_COOLDOWN) return;
+            lastInteractionAt = time;
+            if (!reducedMotion)
             {
-                pokeCount = 0; pokeWindowStart = time;
-                SetMood(Mood.Dizzy, 3.2);
-                spinJump = true; jumpStart = time;
-                Say("别戳啦…奶蛙要晕了，天旋地转呱…");
-                SpawnParticles("✦", 10, Color.FromArgb(245, 180, 40));
-                Beep(300, 160);
-                return;
+                hasOverlay = true; overlayIsMicro = false;
+                overlayClip = clip; overlayStart = time; overlayDuration = CLIP_LONG;
+            }
+            ShowCard(text, statusDetail, DisplayState(), 1.8);
+            if (clip == Clip.HeadPat) SpawnParticles("♥", 5, Color.FromArgb(240, 90, 130));
+            if (clip == Clip.Tail) SpawnParticles("○", 6, Color.FromArgb(120, 180, 230));
+            ScheduleMicro();
+            Render();
+        }
+
+        AgentState DisplayState()
+        {
+            return time < pulseUntil ? pulseState : baseState;
+        }
+
+        // ---------- idle micro actions ----------
+        void ScheduleMicro()
+        {
+            double lo, hi;
+            if (activityLevel == "quiet") { lo = 45; hi = 90; }
+            else if (activityLevel == "lively") { lo = 12; hi = 22; }
+            else { lo = 25; hi = 45; }
+            nextMicroAt = time + lo + rnd.NextDouble() * (hi - lo);
+        }
+
+        void MaybeMicro()
+        {
+            if (time < nextMicroAt) return;
+            ScheduleMicro();
+            if (reducedMotion || baseState != AgentState.Idle || hasOverlay || time < pulseUntil) return;
+            Clip[] micros = new Clip[] { Clip.Stretch, Clip.Yawn, Clip.Eat };
+            Clip pick;
+            do { pick = micros[rnd.Next(micros.Length)]; } while (pick == lastMicro);
+            lastMicro = pick;
+            hasOverlay = true; overlayIsMicro = true;
+            overlayClip = pick; overlayStart = time; overlayDuration = CLIP_LONG;
+        }
+
+        // ---------- status sync (Muse binding) ----------
+        void MaybePoll()
+        {
+            if (time < nextPollAt) return;
+            nextPollAt = time + 15;
+            ThreadPool.QueueUserWorkItem(delegate { PollStatus(); });
+        }
+
+        void PollStatus()
+        {
+            string json = null;
+            try
+            {
+                string local = Path.Combine(configDir, "status.json");
+                if (File.Exists(local)) json = File.ReadAllText(local, Encoding.UTF8);
+            }
+            catch { }
+            if (json == null)
+            {
+                try
+                {
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Encoding = Encoding.UTF8;
+                        wc.Headers[HttpRequestHeader.UserAgent] = "NaiWaPet";
+                        string url = statusUrl;
+                        if (githubToken.Length > 0)
+                        {
+                            url = "https://api.github.com/repos/damn497/naiwa-desktop-pet/contents/status.json?ref=main";
+                            wc.Headers[HttpRequestHeader.Authorization] = "Bearer " + githubToken;
+                            wc.Headers[HttpRequestHeader.Accept] = "application/vnd.github.raw+json";
+                        }
+                        else
+                        {
+                            url += (url.Contains("?") ? "&" : "?") + "t=" + DateTime.UtcNow.Ticks;
+                        }
+                        json = wc.DownloadString(url);
+                    }
+                }
+                catch { json = null; }
             }
 
-            float frogTop = CanvasH() - 14f * (float)userScale - 235f * (float)userScale;
-            float frogH = 235f * (float)userScale;
-            double rel = (loc.Y - frogTop) / frogH;
-            if (rel < 0.24) PatHead();
-            else if (rel > 0.82) TickleFoot();
-            else PokeBelly();
+            if (json == null)
+            {
+                pollFailures++;
+                if (everPolled && pollFailures >= 3 && baseState != AgentState.Disconnected)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        SetBaseState(AgentState.Disconnected, "", "和 Muse 断开啦", "Muse · 状态同步中断", "idle");
+                    }));
+                }
+                return;
+            }
+            pollFailures = 0;
+            everPolled = true;
+            string captured = json;
+            try { BeginInvoke(new Action(delegate { ApplyStatus(captured); })); }
+            catch { }
+        }
+
+        void ApplyStatus(string json)
+        {
+            long seq = (long)GetNum(json, "seq", -1);
+            if (seq == lastSeq) return;
+            lastSeq = seq;
+            copySeq = (int)(seq < 0 ? 0 : seq);
+            string state = GetStr(json, "state", "idle").ToLowerInvariant();
+            string act = GetStr(json, "activity", "");
+            string title = GetStr(json, "title", "");
+            string detail = GetStr(json, "detail", "");
+            string group = GetStr(json, "copy", "");
+            string approvalId = GetStr(json, "approvalId", "");
+
+            tasks = ParseTasks(json);
+
+            if (state == "success")
+            {
+                Pulse(AgentState.Success, title, detail, group.Length > 0 ? group : "success");
+                SetBaseStateQuiet(AgentState.Idle);
+            }
+            else if (state == "error-pulse")
+            {
+                Pulse(AgentState.Error, title, detail, group.Length > 0 ? group : "toolError");
+            }
+            else if (state == "error")
+            {
+                SetBaseState(AgentState.Error, "", title, detail, group.Length > 0 ? group : "error");
+            }
+            else if (state == "thinking")
+                SetBaseState(AgentState.Thinking, "", title, detail, group.Length > 0 ? group : "thinking");
+            else if (state == "working")
+                SetBaseState(AgentState.Working, act, title, detail, group.Length > 0 ? group : GroupFor(AgentState.Working, act));
+            else if (state == "waiting")
+            {
+                SetBaseState(AgentState.Waiting, "", title, detail, group.Length > 0 ? group : "waiting");
+                if (approvalId.Length > 0 && approvalId != lastApprovalId)
+                {
+                    lastApprovalId = approvalId;
+                    PlaySound("APPROVAL");
+                }
+            }
+            else if (state == "stopped")
+            {
+                SetBaseState(AgentState.Idle, "", title.Length > 0 ? title : PickCopy("stopped"), detail, "stopped");
+            }
+            else
+            {
+                SetBaseState(AgentState.Idle, "", title, detail, group.Length > 0 ? group : "idle");
+            }
+            ApplySize();
+            Render();
+        }
+
+        void SetBaseStateQuiet(AgentState st)
+        {
+            baseState = st; activity = "";
+            ScheduleMicro();
+        }
+
+        List<TaskRow> ParseTasks(string json)
+        {
+            List<TaskRow> list = new List<TaskRow>();
+            Match arr = Regex.Match(json, "\"tasks\"\\s*:\\s*\\[(.*?)\\]", RegexOptions.Singleline);
+            if (!arr.Success) return list;
+            foreach (Match m in Regex.Matches(arr.Groups[1].Value, "\\{[^}]*\\}"))
+            {
+                string st = GetStr(m.Value, "state", "idle").ToLowerInvariant();
+                TaskRow row = new TaskRow();
+                row.Text = GetStr(m.Value, "text", "");
+                row.State = st == "thinking" ? AgentState.Thinking
+                    : st == "working" ? AgentState.Working
+                    : st == "waiting" ? AgentState.Waiting
+                    : st == "error" ? AgentState.Error
+                    : st == "success" ? AgentState.Success : AgentState.Idle;
+                if (row.Text.Length > 0) list.Add(row);
+            }
+            return list;
         }
 
         // ---------- tick ----------
         void Tick()
         {
-            double dt = 0.033;
-            time += dt;
+            time += 0.033;
 
-            if (mood != Mood.Normal && time > moodUntil && !sleeping) mood = Mood.Normal;
-            belly = Math.Max(0, belly - dt * 0.02);
-
-            if (burpAt > 0 && time >= burpAt)
-            {
-                burpAt = -1;
-                Say("嗝~ 吃饱了，呱");
-                SetMood(Mood.Happy, 1.5);
-                squashVel -= 1.6;
-                Beep(210, 110);
-            }
-
-            // blink
             if (time >= nextBlink) { blinkStart = time; nextBlink = time + 1.8 + rnd.NextDouble() * 3.2; }
-            // gaze wander
-            if (time >= nextWander)
-            {
-                nextWander = time + 2.5 + rnd.NextDouble() * 3;
-                gazeTargetX = (rnd.NextDouble() - 0.5) * 1.4;
-                gazeTargetY = (rnd.NextDouble() - 0.5) * 0.9;
-            }
-            UpdateGaze(dt);
 
-            // sleep
-            if (!sleeping && time - lastInteract > 90 && pomodoroEnd <= DateTime.Now)
+            if (hasOverlay && overlayClip != Clip.Dragging && time - overlayStart >= overlayDuration)
             {
-                sleeping = true;
-                SetMood(Mood.Sleepy, 9999);
-                Say("Zzz…");
-                bubbleUntil = time + 9999;
+                hasOverlay = false;
+                ScheduleMicro();
             }
 
-            // autonomous actions
-            if (!sleeping && !dragging && !flying && time >= nextAction)
+            // pulse end -> resume base card
+            if (pulseUntil > 0 && time >= pulseUntil)
             {
-                nextAction = time + 6 + rnd.NextDouble() * 9;
-                int act = rnd.Next(10);
-                if (pomodoroEnd > DateTime.Now)
-                {
-                    if (act < 3) waveStart = time;
-                }
-                else if (act <= 2) StartWalk();
-                else if (act == 3) Say();
-                else if (act == 4) waveStart = time;
-                else if (act == 5) Jump(false);
-                else if (act == 6) { sneezeStart = time; SetMood(Mood.Surprised, 0.9); Say("阿嚏！"); Beep(980, 60); }
-                else if (act == 7) { stretchStart = time; Say("伸个懒腰~"); }
-                else if (act == 8) Dance();
-                else Say();
+                pulseUntil = -1;
+                AgentState st = baseState;
+                double ttl = (st == AgentState.Thinking || st == AgentState.Working ||
+                              st == AgentState.Waiting || st == AgentState.Error)
+                              ? double.MaxValue : 4.2;
+                if (time >= cardUntil || cardState == AgentState.Success || cardState == AgentState.Error)
+                    ShowCard(PickCopy(GroupFor(st, activity)), statusDetail, st, ttl);
+                ScheduleMicro();
             }
 
-            // timers: pomodoro / water / hourly
-            if (pomodoroEnd != DateTime.MinValue && pomodoroEnd <= DateTime.Now)
-            {
-                pomodoroEnd = DateTime.MinValue;
-                Say("专注完成！你太棒了，休息五分钟吧");
-                Dance();
-                SpawnParticles("✦", 12, Color.FromArgb(245, 180, 40));
-            }
-            if (waterReminder && DateTime.Now >= nextWater)
-            {
-                nextWater = DateTime.Now.AddMinutes(30);
-                Say("喝水时间到！奶蛙监督你喝一杯");
-                SetMood(Mood.Happy, 2.5);
-                Beep(880, 120);
-            }
-            DateTime now = DateTime.Now;
-            if (now.Minute == 0 && lastHourChimed != now.Hour && now.Hour >= 8 && now.Hour <= 22)
-            {
-                lastHourChimed = now.Hour;
-                if (!sleeping) Say("整点啦，现在 " + now.Hour + " 点，起来活动一下");
-            }
-
-            // movement
-            if (flying) StepPhysics(dt);
-            else if (!dragging && followMouse && !sleeping) StepFollow(dt);
-            else if (!dragging && time < walkUntil) StepWalk(dt);
-
-            if (time < danceUntil && rnd.NextDouble() < 0.10)
-                SpawnParticles("♪", 1, Color.FromArgb(120, 90, 220));
-
-            // spring squash physics
-            double springK = 90, damping = 9;
-            squashVel += (-springK * squash - damping * squashVel) * dt;
-            squash += squashVel * dt;
-            squash = Math.Max(-0.45, Math.Min(0.45, squash));
+            MaybeMicro();
+            MaybePoll();
 
             particles.RemoveAll(delegate(Particle p) { return time - p.Born > p.Life; });
-            foreach (Particle p in particles) { p.X += p.VX * (float)dt; p.Y += p.VY * (float)dt; p.VY -= 14 * (float)dt; }
+            foreach (Particle p in particles)
+            {
+                p.X += p.VX * 0.033f; p.Y += p.VY * 0.033f;
+            }
 
             Location = new Point((int)Math.Round(posX), (int)Math.Round(posY));
             Render();
         }
 
-        void UpdateGaze(double dt)
+        Clip ActiveClip(out double clipTime)
         {
-            double tx = gazeTargetX, ty = gazeTargetY;
-            Point cur = Cursor.Position;
-            double eyeScreenX = posX + Width / 2.0;
-            double eyeScreenY = posY + Height - 235 * userScale;
-            double dx = cur.X - eyeScreenX, dy = cur.Y - eyeScreenY;
-            double dist = Math.Sqrt(dx * dx + dy * dy);
-            if (dist < 620 && !sleeping)
+            if (hasOverlay)
             {
-                tx = Math.Max(-1, Math.Min(1, dx / 260.0));
-                ty = Math.Max(-0.8, Math.Min(0.9, dy / 260.0));
+                clipTime = time - overlayStart;
+                return overlayClip;
             }
-            if (dragging) { tx = 0; ty = 1; }
-            double k = Math.Min(1, dt * 9);
-            gazeX += (tx - gazeX) * k;
-            gazeY += (ty - gazeY) * k;
+            Clip c = BaseClip();
+            if (c != currentClip) { currentClip = c; clipStart = time; }
+            clipTime = time - clipStart;
+            return c;
         }
 
-        void StepWalk(double dt)
+        void SpawnParticles(string text, int count, Color color)
         {
-            Rectangle wa = WorkArea();
-            posX += walkDir * 68 * userScale * dt;
-            if (posX < wa.Left - 30) { walkDir = 1; facingLeft = false; }
-            if (posX + Width > wa.Right + 30) { walkDir = -1; facingLeft = true; }
-        }
-
-        void StepFollow(double dt)
-        {
-            Point cur = Cursor.Position;
-            double targetX = cur.X - Width / 2.0 - 90;
-            double targetY = Math.Min(GroundY(), cur.Y - Height + 130);
-            double dx = targetX - posX, dy = targetY - posY;
-            double dist = Math.Sqrt(dx * dx + dy * dy);
-            if (dist > 46)
+            float cx = Width / 2f, cy = Height - PetH() * 0.72f;
+            for (int i = 0; i < count; i++)
             {
-                double speed = Math.Min(430, 130 + dist * 1.5);
-                posX += dx / dist * speed * dt;
-                posY += dy / dist * speed * dt;
-                facingLeft = dx < -6 ? true : (dx > 6 ? false : facingLeft);
-                walkUntil = time + 0.2; // reuse walk bobbing
-                walkDir = dx < 0 ? -1 : 1;
+                Particle p = new Particle();
+                p.X = cx + (float)(rnd.NextDouble() - 0.5) * 120 * (float)scale;
+                p.Y = cy + (float)(rnd.NextDouble() - 0.5) * 50 * (float)scale;
+                p.VX = (float)(rnd.NextDouble() - 0.5) * 30;
+                p.VY = -40 - (float)rnd.NextDouble() * 36;
+                p.Born = (float)time; p.Life = 1.6f;
+                p.Text = text; p.Color = color;
+                p.Size = 13 + (float)rnd.NextDouble() * 9;
+                particles.Add(p);
             }
-        }
-
-        void StepPhysics(double dt)
-        {
-            Rectangle wa = WorkArea();
-            velY += 2100 * dt;
-            posX += velX * dt;
-            posY += velY * dt;
-            double ground = GroundY();
-
-            if (posX < wa.Left - Width * 0.25) { posX = wa.Left - Width * 0.25; velX = Math.Abs(velX) * 0.72; squashVel -= 2; Beep(240, 50); }
-            if (posX > wa.Right - Width * 0.75) { posX = wa.Right - Width * 0.75; velX = -Math.Abs(velX) * 0.72; squashVel -= 2; Beep(240, 50); }
-            if (posY < wa.Top - Height * 0.4) { posY = wa.Top - Height * 0.4; velY = Math.Abs(velY) * 0.6; }
-
-            if (posY >= ground)
-            {
-                posY = ground;
-                if (Math.Abs(velY) > 340)
-                {
-                    double impact = Math.Min(1, Math.Abs(velY) / 1300.0);
-                    squashVel -= 3 + impact * 6;
-                    velY = -velY * 0.46;
-                    velX *= 0.78;
-                    if (impact > 0.55) { Say("哎哟，肚子着地！"); SetMood(Mood.Dizzy, 1.6); }
-                    Beep(180, 70);
-                    SpawnParticles("✦", 5, Color.FromArgb(200, 180, 140));
-                }
-                else
-                {
-                    flying = false;
-                    velX = 0; velY = 0;
-                    squashVel -= 2.4;
-                    if (mood == Mood.Surprised) SetMood(Mood.Happy, 1.4);
-                }
-            }
-            if (Math.Abs(velX) > 40) facingLeft = velX < 0;
         }
 
         // ---------- render ----------
         void Render()
         {
-            int cw = CanvasW(), ch = CanvasH();
+            int cw = WindowW(), ch = WindowH();
             if (Width != cw || Height != ch) Size = new Size(cw, ch);
-            float s = (float)userScale;
 
             using (Bitmap bmp = new Bitmap(cw, ch, PixelFormat.Format32bppPArgb))
             using (Graphics g = Graphics.FromImage(bmp))
@@ -737,114 +819,165 @@ namespace NaiWaPet
                 g.TextRenderingHint = TextRenderingHint.AntiAlias;
                 g.Clear(Color.Transparent);
 
-                float frogH = 235f * s;
-                float frogW = frogH * frog.Width / frog.Height;
-                float centerX = cw / 2f;
-                float groundY = ch - 14f * s;
+                if (CardVisible()) DrawCard(g, cw);
 
-                bool walking = time < walkUntil && !dragging && !flying;
-                bool dancing = time < danceUntil && !dragging && !flying;
-                double bob = 0, tilt = 0, lift = 0, extraRot = 0;
-                double scaleX = 1 + belly * 0.16, scaleY = 1;
-
-                if (sleeping)
-                {
-                    bob = Math.Sin(time * 1.15) * 2.2 * s;
-                    tilt = Math.Sin(time * 1.15) * 1.6;
-                    scaleY = 1 + Math.Sin(time * 1.15) * 0.012;
-                }
-                else if (dancing)
-                {
-                    double beat = time * 7.2;
-                    bob = -Math.Abs(Math.Sin(beat)) * 17 * s;
-                    tilt = Math.Sin(beat) * 10;
-                    scaleX *= 1 + Math.Sin(beat * 2) * 0.05;
-                    scaleY *= 1 - Math.Sin(beat * 2) * 0.05;
-                    if (Math.Sin(time * 0.9) > 0.985) extraRot = 0;
-                }
-                else if (walking)
-                {
-                    bob = -Math.Abs(Math.Sin(time * 10)) * 10 * s;
-                    tilt = Math.Sin(time * 10) * 5.5;
-                    scaleY *= 1 + Math.Sin(time * 20) * 0.02;
-                }
-                else
-                {
-                    bob = Math.Sin(time * 2.3) * 3.6 * s;
-                    tilt = Math.Sin(time * 1.7) * 2.2;
-                    scaleY *= 1 + Math.Sin(time * 2.3) * 0.014; // breathing
-                    scaleX *= 1 - Math.Sin(time * 2.3) * 0.008;
-                }
-
-                double waveAge = time - waveStart;
-                if (waveAge >= 0 && waveAge < 1.3)
-                    tilt += Math.Sin(waveAge * 17) * 7 * (1 - waveAge / 1.3);
-
-                double sneezeAge = time - sneezeStart;
-                if (sneezeAge >= 0 && sneezeAge < 0.55)
-                {
-                    double k = Math.Sin(sneezeAge / 0.55 * Math.PI);
-                    tilt += k * 13; bob += k * 7 * s;
-                }
-
-                double stretchAge = time - stretchStart;
-                if (stretchAge >= 0 && stretchAge < 1.6)
-                {
-                    double k = Math.Sin(stretchAge / 1.6 * Math.PI);
-                    scaleY *= 1 + 0.13 * k; scaleX *= 1 - 0.06 * k; bob -= k * 5 * s;
-                }
-
-                double jumpAge = time - jumpStart;
-                if (jumpAge >= 0 && jumpAge < 0.8 && !flying)
-                {
-                    double p = jumpAge / 0.8;
-                    lift = Math.Sin(p * Math.PI) * 100 * s;
-                    if (spinJump) extraRot = p * 360;
-                    else tilt += Math.Sin(p * Math.PI * 2) * 6;
-                }
-                if (flying)
-                {
-                    tilt = Math.Max(-24, Math.Min(24, velX * 0.018));
-                    scaleY *= 1 + Math.Min(0.16, Math.Abs(velY) / 7000.0);
-                    scaleX *= 1 - Math.Min(0.09, Math.Abs(velY) / 12000.0);
-                    if (spinJump && Math.Abs(velY) > 500) extraRot = (time * 540) % 360;
-                }
-                if (dragging && dragMoved)
-                {
-                    tilt = Math.Sin(time * 9) * 6;
-                    scaleY *= 1.07; scaleX *= 0.94;
-                }
-                if (dragging && !dragMoved && time - downTime > 0.55)
-                {
-                    double charge = Math.Min(1, (time - downTime - 0.55) / 1.1);
-                    scaleY *= 1 - 0.24 * charge;
-                    scaleX *= 1 + 0.20 * charge;
-                    bob += charge * 10 * s;
-                    tilt += Math.Sin(time * 42) * 2.2 * charge; // trembling
-                }
-
-                // spring squash applied last
-                scaleY *= 1 + squash * 0.55;
-                scaleX *= 1 - squash * 0.42;
-
-                // shadow
-                float liftFrac = (float)Math.Max(0, Math.Min(1, lift / (200 * s) + (flying ? 0.35 : 0)));
-                float shadowW = frogW * 0.74f * (1 - liftFrac * 0.45f);
-                using (SolidBrush sb = new SolidBrush(Color.FromArgb((int)(58 * (1 - liftFrac * 0.55f)), 0, 0, 0)))
-                    g.FillEllipse(sb, centerX - shadowW / 2, groundY - 8 * s, shadowW, 16 * s);
-
-                GraphicsState state = g.Save();
-                g.TranslateTransform(centerX, (float)(groundY + bob - lift));
-                g.RotateTransform((float)(tilt + extraRot));
-                g.ScaleTransform((facingLeft ? -1f : 1f) * (float)scaleX, (float)scaleY);
-                g.DrawImage(frog, -frogW / 2, -frogH, frogW, frogH);
-                DrawFace(g, frogW, frogH, s);
-                g.Restore(state);
-
-                DrawParticles(g, s);
-                DrawBubble(g, cw, centerX, groundY - frogH + (float)(bob - lift) * 0.35f, s);
-
+                DrawPet(g, cw, ch);
+                DrawParticles(g);
                 PushToWindow(bmp);
+            }
+        }
+
+        void DrawPet(Graphics g, int cw, int ch)
+        {
+            float s = (float)scale;
+            float petW = PetW(), petH = PetH();
+            float frogH = petH * 0.96f;
+            float frogW = frogH * frog.Width / frog.Height;
+            float centerX = cw / 2f;
+            float groundY = ch - 13f;
+
+            double clipTime;
+            Clip clip = ActiveClip(out clipTime);
+            double t = reducedMotion ? 0 : clipTime;
+            double bob = 0, tilt = 0, lift = 0, scaleX = 1, scaleY = 1;
+            Mood mood = Mood.Normal;
+            bool eyesUp = false;
+            double lookSide = 0;
+
+            switch (clip)
+            {
+                case Clip.Idle:
+                    bob = Math.Sin(t * 1.9) * 3 * s;
+                    scaleY = 1 + Math.Sin(t * 1.9) * 0.012;
+                    break;
+                case Clip.Thinking:
+                    tilt = Math.Sin(t * 1.4) * 4 - 2;
+                    bob = Math.Sin(t * 1.9) * 2.4 * s;
+                    eyesUp = true;
+                    if (!reducedMotion && rnd.NextDouble() < 0.05)
+                        SpawnParticles("○", 1, Color.FromArgb(150, 175, 220));
+                    break;
+                case Clip.Working:
+                    bob = -Math.Abs(Math.Sin(t * 7.5)) * 7 * s;
+                    tilt = Math.Sin(t * 7.5) * 3.5;
+                    break;
+                case Clip.WorkingSearch:
+                    tilt = Math.Sin(t * 1.8) * 6;
+                    bob = Math.Sin(t * 3.6) * 2.6 * s;
+                    lookSide = Math.Sin(t * 1.8);
+                    break;
+                case Clip.WorkingCommand:
+                    bob = Math.Sin(t * 5.2) * 4.5 * s;
+                    tilt = Math.Sin(t * 5.2) * 2.5;
+                    break;
+                case Clip.Waiting:
+                    tilt = Math.Sin(t * 1.6) * 3.5;
+                    bob = Math.Sin(t * 1.6) * 2.6 * s;
+                    mood = Mood.Surprised;
+                    break;
+                case Clip.Success:
+                    mood = Mood.Happy;
+                    if (t < 3.2)
+                    {
+                        lift = Math.Abs(Math.Sin(t * 5.4)) * 34 * s * Math.Max(0, 1 - t / 3.6);
+                        tilt = Math.Sin(t * 5.4) * 7;
+                        if (!reducedMotion && rnd.NextDouble() < 0.12)
+                            SpawnParticles("✦", 1, Color.FromArgb(245, 180, 40));
+                    }
+                    else { bob = Math.Sin(t * 2.2) * 3 * s; }
+                    break;
+                case Clip.Error:
+                    mood = Mood.Dizzy;
+                    tilt = 7 + Math.Sin(t * 1.3) * 1.6;
+                    bob = 5 * s + Math.Sin(t * 1.3) * 1.6 * s;
+                    scaleY = 0.97;
+                    break;
+                case Clip.Dragging:
+                    mood = Mood.Surprised;
+                    tilt = Math.Sin(t * 4.6) * 8;
+                    scaleY = 1.06; scaleX = 0.95;
+                    lift = 8 * s;
+                    break;
+                case Clip.DragRelease:
+                    {
+                        double p = Math.Min(1, t / CLIP_RELEASE);
+                        double k = Math.Sin(Math.Min(1, p * 2.2) * Math.PI);
+                        scaleY = 1 - 0.17 * k * (1 - p);
+                        scaleX = 1 + 0.14 * k * (1 - p);
+                        tilt = Math.Sin(p * Math.PI * 3) * 4 * (1 - p);
+                        mood = p < 0.4 ? Mood.Surprised : Mood.Happy;
+                    }
+                    break;
+                case Clip.HeadPat:
+                    mood = Mood.Laugh;
+                    if (t < 3) { tilt = Math.Sin(t * 6) * 5; bob = Math.Sin(t * 6) * 3 * s; }
+                    else bob = Math.Sin(t * 1.9) * 3 * s;
+                    break;
+                case Clip.Poke:
+                    mood = Mood.Happy;
+                    if (t < 3) { tilt = Math.Sin(t * 4.4) * 8; lift = Math.Abs(Math.Sin(t * 4.4)) * 12 * s; }
+                    else bob = Math.Sin(t * 1.9) * 3 * s;
+                    break;
+                case Clip.Tail:
+                    mood = t < 1.2 ? Mood.Surprised : Mood.Happy;
+                    tilt = Math.Sin(t * 3.4) * 5;
+                    if (!reducedMotion && t < 3 && rnd.NextDouble() < 0.14)
+                        SpawnParticles("○", 1, Color.FromArgb(120, 180, 230));
+                    break;
+                case Clip.Stretch:
+                    {
+                        double k = Math.Sin(Math.Min(1, t / 4.5) * Math.PI);
+                        scaleY = 1 + 0.14 * k; scaleX = 1 - 0.06 * k;
+                        bob = -k * 6 * s; mood = Mood.Sleepy;
+                    }
+                    break;
+                case Clip.Yawn:
+                    mood = Mood.Sleepy;
+                    bob = Math.Sin(t * 1.4) * 2.4 * s;
+                    if (!reducedMotion && t < 4 && rnd.NextDouble() < 0.03)
+                        SpawnParticles("○", 1, Color.FromArgb(170, 180, 200));
+                    break;
+                case Clip.Eat:
+                    mood = Mood.Happy;
+                    scaleX = 1 + 0.05 * Math.Abs(Math.Sin(t * 3.2)) * Math.Max(0, 1 - t / 6);
+                    bob = Math.Abs(Math.Sin(t * 3.2)) * 3 * s;
+                    break;
+            }
+
+            // shadow
+            float shadowW = frogW * 0.72f;
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(46, 0, 0, 0)))
+                g.FillEllipse(sb, centerX - shadowW / 2, groundY - 7 * s, shadowW, 14 * s);
+
+            GraphicsState state = g.Save();
+            g.TranslateTransform(centerX, (float)(groundY + bob - lift));
+            g.RotateTransform((float)tilt);
+            g.ScaleTransform((float)scaleX, (float)scaleY);
+            g.DrawImage(frog, -frogW / 2, -frogH, frogW, frogH);
+            DrawFace(g, frogW, frogH, s, mood, clip, t, eyesUp, lookSide);
+            g.Restore(state);
+
+            // waiting hourglass
+            if (clip == Clip.Waiting && !reducedMotion)
+            {
+                float hx = centerX + frogW * 0.42f, hy = groundY - frogH * 0.72f + (float)Math.Sin(t * 1.6) * 4 * s;
+                using (Pen pen = new Pen(Color.FromArgb(216, 138, 0), 2.4f * s))
+                {
+                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                    float w = 11 * s, h = 15 * s;
+                    g.DrawLine(pen, hx - w, hy - h, hx + w, hy - h);
+                    g.DrawLine(pen, hx - w, hy + h, hx + w, hy + h);
+                    g.DrawLine(pen, hx - w, hy - h, hx + w, hy + h);
+                    g.DrawLine(pen, hx + w, hy - h, hx - w, hy + h);
+                }
+            }
+            // error sweat
+            if (clip == Clip.Error && !reducedMotion)
+            {
+                float sx = centerX + frogW * 0.30f;
+                float sy = groundY - frogH * 0.94f + (float)((t * 26) % 34) * s;
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(170, 110, 180, 240)))
+                    g.FillEllipse(b, sx, sy, 8 * s, 12 * s);
             }
         }
 
@@ -853,9 +986,8 @@ namespace NaiWaPet
             return new PointF(-frogW / 2 + (float)relX * frogW, -frogH + (float)relY * frogH);
         }
 
-        void DrawFace(Graphics g, float frogW, float frogH, float s)
+        void DrawFace(Graphics g, float frogW, float frogH, float s, Mood mood, Clip clip, double t, bool eyesUp, double lookSide)
         {
-            // face landmarks in frog-blank.png (598x720)
             PointF eyeL = FacePoint(frogW, frogH, 272.0 / 598, 52.0 / 720);
             PointF eyeR = FacePoint(frogW, frogH, 357.0 / 598, 43.0 / 720);
             PointF mouth = FacePoint(frogW, frogH, 322.0 / 598, 90.0 / 720);
@@ -863,11 +995,10 @@ namespace NaiWaPet
             float rxR = frogW * 0.035f, ryR = frogH * 0.027f;
 
             double blinkAge = time - blinkStart;
-            double blinkK = (blinkAge >= 0 && blinkAge < 0.18) ? Math.Sin(blinkAge / 0.18 * Math.PI) : 0;
-            bool talking = time < bubbleUntil && !sleeping && (time - bubbleStart) < bubbleText.Length * 0.09 + 0.4;
+            double blinkK = (!reducedMotion && blinkAge >= 0 && blinkAge < 0.18)
+                ? Math.Sin(blinkAge / 0.18 * Math.PI) : 0;
 
-            // blush
-            if (mood == Mood.Happy || mood == Mood.Love || mood == Mood.Laugh)
+            if (mood == Mood.Happy || mood == Mood.Laugh)
             {
                 using (SolidBrush blush = new SolidBrush(Color.FromArgb(105, 248, 130, 140)))
                 {
@@ -878,25 +1009,12 @@ namespace NaiWaPet
                 }
             }
 
-            DrawEye(g, eyeL, rxL, ryL, blinkK, s, true);
-            DrawEye(g, eyeR, rxR, ryR, blinkK, s, false);
-
-            // brows
-            if (mood == Mood.Surprised || mood == Mood.Dizzy)
-            {
-                using (Pen brow = new Pen(Color.FromArgb(120, 85, 40), 2.2f * s))
-                {
-                    brow.StartCap = LineCap.Round; brow.EndCap = LineCap.Round;
-                    float raise = mood == Mood.Surprised ? 5 * s : 0;
-                    g.DrawArc(brow, eyeL.X - rxL, eyeL.Y - ryL - 9 * s - raise, rxL * 2, ryL * 1.5f, 200, 140);
-                    g.DrawArc(brow, eyeR.X - rxR, eyeR.Y - ryR - 8 * s - raise, rxR * 2, ryR * 1.5f, 200, 140);
-                }
-            }
-
-            DrawMouth(g, mouth, frogW, s, talking);
+            DrawEye(g, eyeL, rxL, ryL, blinkK, s, mood, eyesUp, lookSide);
+            DrawEye(g, eyeR, rxR, ryR, blinkK, s, mood, eyesUp, lookSide);
+            DrawMouth(g, mouth, frogW, s, mood, clip, t);
         }
 
-        void DrawEye(Graphics g, PointF c, float rx, float ry, double blinkK, float s, bool isLeft)
+        void DrawEye(Graphics g, PointF c, float rx, float ry, double blinkK, float s, Mood mood, bool eyesUp, double lookSide)
         {
             if (mood == Mood.Happy || mood == Mood.Laugh)
             {
@@ -907,7 +1025,7 @@ namespace NaiWaPet
                 }
                 return;
             }
-            if (mood == Mood.Sleepy || sleeping)
+            if (mood == Mood.Sleepy)
             {
                 using (Pen pen = new Pen(Color.FromArgb(45, 40, 30), 3f * s))
                 {
@@ -921,38 +1039,24 @@ namespace NaiWaPet
                 using (Pen pen = new Pen(Color.FromArgb(45, 40, 30), 3.2f * s))
                 {
                     pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-                    float r = rx * 0.72f;
+                    float r = rx * 0.7f;
                     g.DrawLine(pen, c.X - r, c.Y - r, c.X + r, c.Y + r);
                     g.DrawLine(pen, c.X + r, c.Y - r, c.X - r, c.Y + r);
                 }
                 return;
             }
-            if (mood == Mood.Love)
-            {
-                using (Font f = new Font("Segoe UI Symbol", rx * 1.7f, FontStyle.Bold))
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(238, 80, 120)))
-                {
-                    SizeF ts = g.MeasureString("♥", f);
-                    g.DrawString("♥", f, b, c.X - ts.Width / 2, c.Y - ts.Height / 2);
-                }
-                return;
-            }
-
             float openK = (float)(1 - blinkK * 0.92);
             float eyeRy = Math.Max(1.2f * s, ry * openK * (mood == Mood.Surprised ? 1.18f : 1f));
             float eyeRx = rx * (mood == Mood.Surprised ? 1.12f : 1f);
-
             using (SolidBrush white = new SolidBrush(Color.FromArgb(172, 208, 178)))
                 g.FillEllipse(white, c.X - eyeRx, c.Y - eyeRy, eyeRx * 2, eyeRy * 2);
             using (Pen rim = new Pen(Color.FromArgb(90, 120, 95, 80), 1.2f * s))
                 g.DrawEllipse(rim, c.X - eyeRx, c.Y - eyeRy, eyeRx * 2, eyeRy * 2);
-
             if (openK > 0.25f)
             {
-                double gx = facingLeft ? -gazeX : gazeX;
                 float pupilR = eyeRx * (mood == Mood.Surprised ? 0.42f : 0.58f);
-                float px = c.X + (float)gx * eyeRx * 0.38f;
-                float py = c.Y + (float)gazeY * eyeRy * 0.42f;
+                float px = c.X + (float)lookSide * eyeRx * 0.36f;
+                float py = c.Y + (eyesUp ? -eyeRy * 0.38f : 0);
                 using (SolidBrush pupil = new SolidBrush(Color.FromArgb(22, 20, 18)))
                     g.FillEllipse(pupil, px - pupilR, py - pupilR * openK, pupilR * 2, pupilR * 2 * openK);
                 using (SolidBrush hi = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
@@ -960,18 +1064,22 @@ namespace NaiWaPet
             }
         }
 
-        void DrawMouth(Graphics g, PointF m, float frogW, float s, bool talking)
+        void DrawMouth(Graphics g, PointF m, float frogW, float s, Mood mood, Clip clip, double t)
         {
             float mw = frogW * 0.125f;
             Color dark = Color.FromArgb(88, 42, 26);
-
-            if (mood == Mood.Sleepy || sleeping)
+            if (clip == Clip.Yawn || clip == Clip.Stretch)
             {
-                using (Pen pen = new Pen(dark, 2.6f * s))
-                {
-                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-                    g.DrawArc(pen, m.X - mw * 0.32f, m.Y - 7 * s, mw * 0.64f, 13 * s, 20, 140);
-                }
+                float open = (float)Math.Sin(Math.Min(1, t / 4.5) * Math.PI);
+                using (SolidBrush b = new SolidBrush(dark))
+                    g.FillEllipse(b, m.X - 8 * s, m.Y - 6 * s, 16 * s, (6 + 15 * open) * s);
+                return;
+            }
+            if (clip == Clip.Eat)
+            {
+                float chew = (float)Math.Abs(Math.Sin(t * 6));
+                using (SolidBrush b = new SolidBrush(dark))
+                    g.FillEllipse(b, m.X - mw * 0.3f, m.Y - 4 * s, mw * 0.6f, (4 + 9 * chew) * s);
                 return;
             }
             if (mood == Mood.Surprised || mood == Mood.Dizzy)
@@ -980,10 +1088,9 @@ namespace NaiWaPet
                     g.FillEllipse(b, m.X - 7 * s, m.Y - 8 * s, 14 * s, 17 * s);
                 return;
             }
-            if (talking || mood == Mood.Laugh)
+            if (mood == Mood.Laugh)
             {
-                double open = talking ? (0.45 + 0.55 * Math.Abs(Math.Sin(time * 13))) : 1.0;
-                float mh = (float)(15 * s * open) + 4 * s;
+                float mh = 17 * s;
                 using (GraphicsPath path = new GraphicsPath())
                 {
                     path.AddArc(m.X - mw / 2, m.Y - mh * 0.55f, mw, mh * 1.5f, 0, 180);
@@ -994,17 +1101,17 @@ namespace NaiWaPet
                     g.FillEllipse(tongue, m.X - mw * 0.26f, m.Y + mh * 0.42f, mw * 0.52f, mh * 0.5f);
                 return;
             }
-            // gentle smile
             using (Pen pen = new Pen(dark, 3f * s))
             {
                 pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-                float smileW = mw * (mood == Mood.Happy || mood == Mood.Love ? 1.05f : 0.82f);
+                float smileW = mw * (mood == Mood.Happy ? 1.05f : 0.82f);
                 g.DrawArc(pen, m.X - smileW / 2, m.Y - 11 * s, smileW, 20 * s, 15, 150);
             }
         }
 
-        void DrawParticles(Graphics g, float s)
+        void DrawParticles(Graphics g)
         {
+            float s = (float)scale;
             foreach (Particle p in particles)
             {
                 double age = time - p.Born;
@@ -1015,64 +1122,137 @@ namespace NaiWaPet
             }
         }
 
-        string WrapText(Graphics g, string text, Font font, float maxWidth)
+        // ---------- status card (dafeiyu style) ----------
+        void StateColors(AgentState st, out Color bg, out Color fg)
         {
-            List<string> lines = new List<string>();
-            string cur = "";
-            foreach (char ch in text)
+            switch (st)
             {
-                if (g.MeasureString(cur + ch, font).Width > maxWidth && cur.Length > 0)
-                {
-                    lines.Add(cur); cur = ch.ToString();
-                }
-                else cur += ch;
+                case AgentState.Success: bg = ColorTranslator.FromHtml("#D9F7E4"); fg = ColorTranslator.FromHtml("#12B85A"); break;
+                case AgentState.Error: bg = ColorTranslator.FromHtml("#FDE3E3"); fg = ColorTranslator.FromHtml("#E5484D"); break;
+                case AgentState.Waiting: bg = ColorTranslator.FromHtml("#FFF0CE"); fg = ColorTranslator.FromHtml("#D88A00"); break;
+                case AgentState.Thinking: bg = ColorTranslator.FromHtml("#E2ECFF"); fg = ColorTranslator.FromHtml("#4C78E8"); break;
+                case AgentState.Working: bg = ColorTranslator.FromHtml("#DDEBFF"); fg = ColorTranslator.FromHtml("#3478F6"); break;
+                case AgentState.Disconnected: bg = ColorTranslator.FromHtml("#ECEEF1"); fg = ColorTranslator.FromHtml("#7B818A"); break;
+                default: bg = ColorTranslator.FromHtml("#ECEEF1"); fg = ColorTranslator.FromHtml("#747A84"); break;
             }
-            if (cur.Length > 0) lines.Add(cur);
-            return string.Join("\n", lines.ToArray());
         }
 
-        void DrawBubble(Graphics g, int cw, float centerX, float frogTopY, float s)
+        string StateLabel(AgentState st)
         {
-            string text = null;
-            if (pomodoroEnd > DateTime.Now && time >= bubbleUntil)
+            switch (st)
             {
-                TimeSpan remain = pomodoroEnd - DateTime.Now;
-                text = "专注中 " + ((int)remain.TotalMinutes).ToString("00") + ":" + remain.Seconds.ToString("00");
+                case AgentState.Success: return "完成啦";
+                case AgentState.Error: return "出问题了";
+                case AgentState.Waiting: return "等你呢";
+                case AgentState.Thinking: return "思考中";
+                case AgentState.Working: return "干活中";
+                case AgentState.Disconnected: return "已断开";
+                default: return "休息中";
             }
-            else if (time < bubbleUntil && bubbleText.Length > 0)
-            {
-                int chars = sleeping ? bubbleText.Length
-                    : Math.Min(bubbleText.Length, (int)((time - bubbleStart) * 16) + 1);
-                text = bubbleText.Substring(0, chars);
-            }
-            if (string.IsNullOrEmpty(text)) return;
+        }
 
-            using (Font font = new Font("Microsoft YaHei UI", 13.5f * s, FontStyle.Bold))
+        void DrawCard(Graphics g, int cw)
+        {
+            float s = (float)bubbleScale;
+            float cardW = CardW(), cardH = CardH();
+            float bx = Math.Max(14, (cw - cardW) / 2f);
+            float by = 8;
+
+            // shadows
+            using (GraphicsPath sp = RoundedRect(bx, by + 13 * s, cardW, cardH, 30 * s))
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(13, 17, 24, 39)))
+                g.FillPath(sb, sp);
+            using (GraphicsPath sp = RoundedRect(bx, by + 7 * s, cardW, cardH, 30 * s))
+            using (SolidBrush sb = new SolidBrush(Color.FromArgb(18, 17, 24, 39)))
+                g.FillPath(sb, sp);
+            using (GraphicsPath path = RoundedRect(bx, by, cardW, cardH, 30 * s))
+            using (SolidBrush fill = new SolidBrush(Color.FromArgb(248, 252, 252, 253)))
+            using (Pen border = new Pen(Color.FromArgb(205, 218, 221, 226), 1f))
             {
-                string wrapped = WrapText(g, text, font, 265 * s);
-                SizeF ts = g.MeasureString(wrapped, font);
-                float bw = ts.Width + 32 * s;
-                float bh = ts.Height + 22 * s;
-                float bx = Math.Max(4, Math.Min(cw - bw - 4, centerX - bw / 2));
-                float by = Math.Max(4, frogTopY - bh - 30 * s);
-                using (GraphicsPath path = RoundedRect(bx, by, bw, bh, 16 * s))
-                using (SolidBrush fill = new SolidBrush(Color.FromArgb(244, 255, 255, 255)))
-                using (Pen border = new Pen(Color.FromArgb(95, 120, 80, 40), 1.6f * s))
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            if (tasks.Count >= 2)
+            {
+                using (Font titleFont = new Font("Microsoft YaHei UI", 11f * Math.Max(1f, s), FontStyle.Bold))
+                using (SolidBrush tb = new SolidBrush(ColorTranslator.FromHtml("#25282D")))
+                    g.DrawString(tasks.Count + " 个任务进行中", titleFont, tb, bx + 24 * s, by + 13 * s);
+                int rows = Math.Min(tasks.Count, 3);
+                for (int i = 0; i < rows; i++)
                 {
-                    g.FillPath(fill, path);
-                    g.DrawPath(border, path);
-                    PointF[] tail = new PointF[] {
-                        new PointF(centerX - 9 * s, by + bh - 2),
-                        new PointF(centerX + 9 * s, by + bh - 2),
-                        new PointF(centerX, by + bh + 13 * s)
-                    };
-                    g.FillPolygon(fill, tail);
+                    Color bg, fg; StateColors(tasks[i].State, out bg, out fg);
+                    float ry = by + (44 + i * 26) * s;
+                    using (SolidBrush dot = new SolidBrush(fg))
+                        g.FillEllipse(dot, bx + 24 * s, ry + 4 * s, 8 * s, 8 * s);
+                    using (Font f = new Font("Microsoft YaHei UI", 9f * s))
+                    using (SolidBrush tb = new SolidBrush(ColorTranslator.FromHtml("#747981")))
+                        g.DrawString(StateLabel(tasks[i].State) + " · " + tasks[i].Text, f, tb, bx + 42 * s, ry);
                 }
-                using (SolidBrush tb = new SolidBrush(Color.FromArgb(70, 55, 30)))
+                if (tasks.Count > 3)
                 {
-                    StringFormat fmt = new StringFormat();
-                    fmt.Alignment = StringAlignment.Center;
-                    g.DrawString(wrapped, font, tb, new RectangleF(bx + 8 * s, by + 10 * s, bw - 16 * s, bh - 14 * s), fmt);
+                    using (Font f = new Font("Microsoft YaHei UI", 9f * s))
+                    using (SolidBrush tb = new SolidBrush(ColorTranslator.FromHtml("#9AA0A6")))
+                        g.DrawString("还有 " + (tasks.Count - 3) + " 个任务…", f, tb, bx + 42 * s, by + (44 + 3 * 26) * s);
+                }
+                return;
+            }
+
+            using (Font titleFont = new Font("Microsoft YaHei UI", 11f * Math.Max(1f, s), FontStyle.Bold))
+            using (SolidBrush tb = new SolidBrush(ColorTranslator.FromHtml("#25282D")))
+            {
+                StringFormat fmt = new StringFormat();
+                fmt.Trimming = StringTrimming.EllipsisCharacter;
+                fmt.FormatFlags = StringFormatFlags.NoWrap;
+                g.DrawString(cardTitle, titleFont, tb,
+                    new RectangleF(bx + 24 * s, by + 15 * s, cardW - 102 * s, 27 * s), fmt);
+            }
+            using (Font detailFont = new Font("Microsoft YaHei UI", 9f * s))
+            using (SolidBrush db = new SolidBrush(ColorTranslator.FromHtml("#747981")))
+            {
+                StringFormat fmt = new StringFormat();
+                fmt.Trimming = StringTrimming.EllipsisCharacter;
+                fmt.FormatFlags = StringFormatFlags.NoWrap;
+                g.DrawString(cardDetail, detailFont, db,
+                    new RectangleF(bx + 24 * s, by + 43 * s, cardW - 102 * s, 22 * s), fmt);
+            }
+
+            // status icon
+            Color ibg, ifg; StateColors(cardState, out ibg, out ifg);
+            float cx = bx + cardW - 39 * s, cy = by + 42 * s, r = 23 * s;
+            using (SolidBrush b = new SolidBrush(ibg))
+                g.FillEllipse(b, cx - r, cy - r, r * 2, r * 2);
+            using (Pen pen = new Pen(ifg, 3f * s))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                if (cardState == AgentState.Success)
+                {
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(cx - 9 * s, cy + 1 * s),
+                        new PointF(cx - 3 * s, cy + 7 * s),
+                        new PointF(cx + 10 * s, cy - 7 * s) });
+                }
+                else if (cardState == AgentState.Error)
+                {
+                    g.DrawLine(pen, cx - 7 * s, cy - 7 * s, cx + 7 * s, cy + 7 * s);
+                    g.DrawLine(pen, cx + 7 * s, cy - 7 * s, cx - 7 * s, cy + 7 * s);
+                }
+                else if (cardState == AgentState.Waiting)
+                {
+                    g.DrawLine(pen, cx, cy - 10 * s, cx, cy + 3 * s);
+                    using (SolidBrush dot = new SolidBrush(ifg))
+                        g.FillEllipse(dot, cx - 2.2f * s, cy + 7 * s, 4.4f * s, 4.4f * s);
+                }
+                else if (cardState == AgentState.Thinking || cardState == AgentState.Working)
+                {
+                    using (SolidBrush dot = new SolidBrush(ifg))
+                        for (int i = -1; i <= 1; i++)
+                            g.FillEllipse(dot, cx + i * 11 * s - 3.4f * s, cy - 3.4f * s, 6.8f * s, 6.8f * s);
+                }
+                else
+                {
+                    using (SolidBrush dot = new SolidBrush(ifg))
+                        g.FillEllipse(dot, cx - 3.6f * s, cy - 3.6f * s, 7.2f * s, 7.2f * s);
                 }
             }
         }
@@ -1119,6 +1299,7 @@ namespace NaiWaPet
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             Application.Run(new PetForm());
         }
     }
