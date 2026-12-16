@@ -66,6 +66,8 @@ namespace NaiWaPet
         const double INTERACTION_COOLDOWN = 1.2;
 
         Bitmap frog;
+        NotifyIcon tray;
+        EventWaitHandle showEvent;
         System.Windows.Forms.Timer timer;
         Random rnd = new Random();
         double time = 0;
@@ -163,11 +165,13 @@ namespace NaiWaPet
             Location = new Point((int)posX, (int)posY);
 
             BuildMenu();
+            SetupTray();
             MouseDown += OnMouseDown;
             MouseMove += OnMouseMove;
             MouseUp += OnMouseUp;
             MouseDoubleClick += delegate { Interact(Clip.HeadPat, "好啦好啦，知道你喜欢我~"); };
 
+            FormClosed += delegate { if (tray != null) { tray.Visible = false; tray.Dispose(); } };
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 33;
             timer.Tick += delegate { Tick(); };
@@ -175,6 +179,13 @@ namespace NaiWaPet
 
             // initial card (dafeiyu: 4200ms)
             ShowCard(PickCopy("idle"), "Muse · 等待下一次任务", AgentState.Idle, 4.2);
+#if DIAG
+            Rectangle wa2 = Screen.PrimaryScreen.WorkingArea;
+            posX = wa2.Left + (wa2.Width - Width) / 2;
+            posY = wa2.Top + (wa2.Height - Height) / 2;
+            Location = new Point((int)posX, (int)posY);
+            CrashLog("DIAG start pos=" + posX + "," + posY + " size=" + Width + "x" + Height + " scale=" + scale);
+#endif
             ScheduleMicro();
             nextPollAt = 1.0;
             Render();
@@ -235,8 +246,10 @@ namespace NaiWaPet
         void ClampPos()
         {
             Rectangle wa = Screen.FromPoint(new Point((int)posX + Width / 2, (int)posY + Height / 2)).WorkingArea;
-            posX = Math.Max(wa.Left - Width + 60, Math.Min(wa.Right - 60, posX));
-            posY = Math.Max(wa.Top - Height + 60, Math.Min(wa.Bottom - 60, posY));
+            if (Width <= wa.Width) posX = Math.Max(wa.Left, Math.Min(wa.Right - Width, posX));
+            else posX = Math.Max(wa.Left - Width + 80, Math.Min(wa.Right - 80, posX));
+            if (Height <= wa.Height) posY = Math.Max(wa.Top, Math.Min(wa.Bottom - Height, posY));
+            else posY = Math.Max(wa.Top - Height + 80, Math.Min(wa.Bottom - 80, posY));
         }
 
         // ---------- config / layout persistence ----------
@@ -257,9 +270,9 @@ namespace NaiWaPet
                 posX = GetNum(t, "posX", -1);
                 posY = GetNum(t, "posY", -1);
                 string ss = GetStr(t, "soundStates", "SUCCESS,ERROR");
-                soundStates = new List<string>(ss.Split(','));
+                soundStates = new List<string>(ss.Split(new char[]{','}));
                 string bs = GetStr(t, "bubbleStates", "SUCCESS,ERROR,WAITING");
-                bubbleStates = new List<string>(bs.Split(','));
+                bubbleStates = new List<string>(bs.Split(new char[]{','}));
             }
             catch { }
         }
@@ -349,7 +362,7 @@ namespace NaiWaPet
 
             menu.Items.Add(new ToolStripMenuItem("打开 Muse", null, delegate { OpenClaude(); }));
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("本次隐藏", null, delegate { SaveConfig(); Hide(); }));
+            menu.Items.Add(new ToolStripMenuItem("本次隐藏", null, delegate { SaveConfig(); Hide(); if (tray != null) tray.ShowBalloonTip(2500, "奶蛙", "我躲起来啦，点托盘图标叫我回来", ToolTipIcon.None); }));
             menu.Items.Add(new ToolStripMenuItem("本次关闭", null, delegate { SaveConfig(); Close(); }));
 
             menu.Opening += delegate
@@ -361,6 +374,40 @@ namespace NaiWaPet
                 miReduced.Checked = reducedMotion;
             };
             ContextMenuStrip = menu;
+        }
+
+        void SetupTray()
+        {
+            try
+            {
+                tray = new NotifyIcon();
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream("NaiWaPet.frog.ico"))
+                {
+                    if (s != null) tray.Icon = new Icon(s);
+                }
+                tray.Text = "奶蛙";
+                tray.Visible = true;
+                ContextMenuStrip trayMenu = new ContextMenuStrip();
+                trayMenu.Items.Add(new ToolStripMenuItem("显示奶蛙", null, delegate { ShowPet(); }));
+                trayMenu.Items.Add(new ToolStripMenuItem("打开 Muse", null, delegate { OpenClaude(); }));
+                trayMenu.Items.Add(new ToolStripSeparator());
+                trayMenu.Items.Add(new ToolStripMenuItem("本次关闭", null, delegate { SaveConfig(); Close(); }));
+                tray.ContextMenuStrip = trayMenu;
+                tray.DoubleClick += delegate { ShowPet(); };
+                bool created;
+                showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "NaiWaPetShowEvent", out created);
+            }
+            catch { }
+        }
+
+        void ShowPet()
+        {
+            Show();
+            ClampPos();
+            Location = new Point((int)Math.Round(posX), (int)Math.Round(posY));
+            TopMost = true;
+            Render();
         }
 
         void OpenClaude()
@@ -762,6 +809,7 @@ namespace NaiWaPet
                 ScheduleMicro();
             }
 
+            if (showEvent != null && showEvent.WaitOne(0)) ShowPet();
             MaybeMicro();
             MaybePoll();
 
@@ -1294,13 +1342,52 @@ namespace NaiWaPet
             }
         }
 
+        static void CrashLog(string msg)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NaiWaPet");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "crash.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+
         [STAThread]
         static void Main()
         {
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                CrashLog("Unhandled: " + e.ExceptionObject);
+                try { MessageBox.Show("奶蛙启动出错，日志在 %AppData%\\NaiWaPet\\crash.log\n" + e.ExceptionObject, "奶蛙"); } catch { }
+            };
+            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            {
+                CrashLog("Thread: " + e.Exception);
+            };
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            Application.Run(new PetForm());
+            bool createdNew;
+            #if DIAG
+            using (Mutex mutex = new Mutex(true, "NaiWaPetDiagInstance", out createdNew))
+#else
+            using (Mutex mutex = new Mutex(true, "NaiWaPetSingleInstance", out createdNew))
+#endif
+            {
+                if (!createdNew)
+                {
+                    try
+                    {
+                        using (EventWaitHandle ev = EventWaitHandle.OpenExisting("NaiWaPetShowEvent"))
+                            ev.Set();
+                    }
+                    catch { }
+                    return;
+                }
+                Application.Run(new PetForm());
+            }
         }
     }
 }
