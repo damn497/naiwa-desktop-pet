@@ -1,8 +1,8 @@
 {
-  "seq": 2,
-  "state": "working",
-  "activity": "editing",
+  "seq": 3,
+  "state": "success",
+  "activity": "",
   "title": "",
-  "detail": "Muse · 实现阶段",
-  "copy": "editing"
+  "detail": "Muse · 任务完成",
+  "copy": "success"
 }
