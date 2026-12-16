@@ -1,8 +1,12 @@
 {
-  "seq": 3,
-  "state": "success",
-  "activity": "",
+  "seq": 4,
+  "state": "working",
+  "activity": "editing",
   "title": "",
-  "detail": "Muse · 任务完成",
-  "copy": "success"
+  "detail": "Muse · 实现阶段",
+  "copy": "editing",
+  "tasks": [
+    { "state": "working", "text": "奶蛙桌宠功能对齐大肥鱼" },
+    { "state": "thinking", "text": "TK 日区运营规划" }
+  ]
 }
